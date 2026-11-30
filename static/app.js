@@ -408,6 +408,21 @@ bind('skipBtn', () => {
 });
 bind('prevBtn', () => gotoRel(-1)); bind('nextBtn', () => gotoRel(1));
 bind('fitBtn', () => fit('all')); bind('fitWBtn', () => fit('width')); bind('z100Btn', () => fit('1'));
+bind('eraseBtn', async () => {
+  if (!confirm('done済みの画像すべてにOCRでテキスト消去を実行します。\n初回はモデルのダウンロード（約500MB）が発生します。\n画像数によっては数分かかります。続けますか？')) return;
+  $('eraseBtn').disabled = true;
+  $('eraseBtn').textContent = '消去中...';
+  try {
+    const j = await api('/api/erase_text', { method: 'POST' });
+    if (!j.ok) { toast('エラー: ' + (j.error || '不明')); return; }
+    toast(`消去完了: ${j.erase.erased} 件 / 学習データ ${j.export.exported} 件（うちテキスト消去済み ${j.export.no_text} 件）`);
+  } catch (e) {
+    toast('テキスト消去に失敗しました: ' + e.message);
+  } finally {
+    $('eraseBtn').disabled = false;
+    $('eraseBtn').textContent = 'テキスト消去実行';
+  }
+});
 bind('helpBtn', () => $('help').showModal());
 bind('toggleList', () => $('sidebar').classList.toggle('hidden'));
 $('filter').addEventListener('change', renderList); $('search').addEventListener('input', renderList);

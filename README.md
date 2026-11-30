@@ -2,6 +2,7 @@
 
 表画像を左に表示し、右のExcel風グリッドで **文字を含まない表構造（白紙の表）** を作るWebアプリです。
 作成した構造は、元画像と一緒に LLaMA-Factory（ShareGPT形式）の学習データとして保存されます。
+また、OCR でセル内のテキストを消去した画像も生成でき、同じ学習データに追加することで **文字情報なしに表構造を認識するモデル** の学習に利用できます。
 
 ## 起動（Linux）
 
@@ -25,18 +26,20 @@ ssh -L 8000:127.0.0.1:8000 ユーザ名@研究室PC
 | `--prompt` | 学習データの指示文（既定:「この表の構造を、文字を含まないHTMLで出力してください。」） |
 | `--port` / `--host` | 待ち受けポート・アドレス（既定: 8000 / 127.0.0.1） |
 | `--export-only` | 画面を開かずに学習データだけ書き出し直す |
+| `--erase-text` | done済み画像のテキストをOCRで消去し、テキスト消去済み画像も学習データに追加して終了 |
 
 ## 出力
 
 ```
 dataset/
   images/t001.png              元画像をそのままコピー（作成済みの表のみ）
+  images_no_text/t001.png      テキスト消去済み画像（--erase-text 実行後に生成）
   annotations/t001.json        編集状態（再編集用）
   table_structure.jsonl        学習データ（作成済みの表のみ。保存のたびに自動で更新）
   dataset_info.json            LLaMA-Factory用の定義（データセット名: table_structure）
 ```
 
-学習データ1件の例:
+学習データ1件の例（元画像）:
 
 ```json
 {"messages": [{"role": "user", "content": "<image>この表の構造を、文字を含まないHTMLで出力してください。"},
@@ -44,7 +47,35 @@ dataset/
  "images": ["images/t001.png"], "id": "t001"}
 ```
 
+テキスト消去済み画像が存在する場合は、同じ JSONL にエントリが追加されます（id に `_notext` が付く）:
+
+```json
+{"messages": [{"role": "user", "content": "<image>この表の構造を、文字を含まないHTMLで出力してください。"},
+              {"role": "assistant", "content": "<table>...</table>"}],
+ "images": ["images_no_text/t001.png"], "id": "t001_notext"}
+```
+
 LLaMA-Factoryでは、`dataset_dir` にこの出力フォルダを、`dataset` に `table_structure` を指定します。
+
+## テキスト消去済み画像の生成
+
+OCR（easyocr）を使って、表画像のセル内テキストを白塗りで消去した画像を `images_no_text/` に生成します。
+元画像の罫線・背景はそのまま残り、テキスト部分だけが消去されます。
+
+**CLIから一括実行する場合:**
+
+```bash
+python app.py --images /path/to/table_images --out /path/to/dataset --erase-text
+```
+
+**Web UIから実行する場合:**
+
+ブラウザ上の「テキスト消去実行」ボタンをクリックします。
+
+> **注意:**
+> - 初回実行時に easyocr のモデルが自動ダウンロードされます（約500MB）
+> - 画像数が多い場合は数分かかります
+> - `images_no_text/` に既に存在する画像はスキップされます（再実行時も安全）
 
 ## HTMLの決まり
 
