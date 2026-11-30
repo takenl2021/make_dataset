@@ -9,12 +9,18 @@
 保存先（--out）:
     dataset/
       images/<元のファイル名>         … 作成済みの表の画像（元画像をそのままコピー）
+      images_no_text/<元のファイル名> … テキスト消去済み画像（--erase-text 実行後に生成）
       annotations/<ID>.json           … 編集状態（再編集用。行数・列数・結合・見出し行数・状態・メモ）
       table_structure.jsonl           … LLaMA-Factory（ShareGPT形式）の学習データ
       dataset_info.json               … LLaMA-Factory用のデータセット定義
 
 学習データを書き出し直すだけ:
     python app.py --images ./table_images --out ./dataset --export-only
+
+テキスト消去済み画像を生成して学習データに追加:
+    python app.py --images ./table_images --out ./dataset --erase-text
+    ※ 初回実行時に easyocr のモデルが自動ダウンロードされます（約500MB）
+    ※ images_no_text/ が存在する画像はJSONLに追加エントリとして含まれます
 """
 import argparse
 import json
@@ -32,6 +38,53 @@ DEFAULT_PROMPT = "この表の構造を、文字を含まないHTMLで出力し�
 DATASET_NAME = "table_structure"
 JSONL_NAME = "table_structure.jsonl"
 STATUSES = {"todo", "done", "skipped"}
+
+# ---------------------------------------------------------------- テキスト消去 (easyocr)
+
+_ocr_reader = None
+
+
+def _get_ocr_reader():
+    global _ocr_reader
+    if _ocr_reader is None:
+        try:
+            import easyocr
+        except ImportError:
+            raise ImportError(
+                "easyocr が必要です: pip install easyocr\n"
+                "初回実行時にモデルが自動ダウンロードされます（約500MB）"
+            )
+        print("OCRモデルを初期化中...", file=sys.stderr, flush=True)
+        _ocr_reader = easyocr.Reader(["ja", "en"], verbose=False)
+    return _ocr_reader
+
+
+def erase_text(src: Path, dst: Path):
+    """元画像のテキスト領域をOCRで検出して白塗りし dst に保存する。"""
+    try:
+        import numpy as np
+        from PIL import Image, ImageDraw
+    except ImportError:
+        raise ImportError("Pillow と numpy が必要です: pip install Pillow numpy")
+
+    reader = _get_ocr_reader()
+    img = Image.open(src).convert("RGB")
+    results = reader.readtext(np.array(img), paragraph=False)
+
+    draw = ImageDraw.Draw(img)
+    for bbox, _text, conf in results:
+        if conf < 0.1:
+            continue
+        xs = [int(p[0]) for p in bbox]
+        ys = [int(p[1]) for p in bbox]
+        pad = 2
+        draw.rectangle(
+            [min(xs) - pad, min(ys) - pad, max(xs) + pad, max(ys) + pad],
+            fill="white",
+        )
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    img.save(dst)
 
 
 # ---------------------------------------------------------------- 構造 → HTML / 検査
@@ -142,6 +195,7 @@ class Store:
         self.prompt = prompt
         self.ann_dir = self.out / "annotations"
         self.img_out = self.out / "images"
+        self.img_no_text = self.out / "images_no_text"
         self.ann_dir.mkdir(parents=True, exist_ok=True)
         self.img_out.mkdir(parents=True, exist_ok=True)
 
@@ -195,6 +249,7 @@ class Store:
     def export(self):
         """作成済み（done）の表から学習データを書き出し直す。"""
         lines, n_skip, missing = [], 0, []
+        n_no_text = 0
         for p in sorted(self.ann_dir.glob("*.json")):
             rec = json.loads(p.read_text(encoding="utf-8"))
             if rec.get("status") != "done":
@@ -216,6 +271,17 @@ class Store:
                 "images": [f'images/{rec["image"]}'],
                 "id": rec["id"],
             }, ensure_ascii=False))
+            # テキスト消去済み画像が存在する場合は追加エントリを追加
+            if (self.img_no_text / rec["image"]).exists():
+                lines.append(json.dumps({
+                    "messages": [
+                        {"role": "user", "content": "<image>" + self.prompt},
+                        {"role": "assistant", "content": html},
+                    ],
+                    "images": [f'images_no_text/{rec["image"]}'],
+                    "id": rec["id"] + "_notext",
+                }, ensure_ascii=False))
+                n_no_text += 1
         atomic_write(self.out / JSONL_NAME, "\n".join(lines) + ("\n" if lines else ""))
         info = {
             DATASET_NAME: {
@@ -227,7 +293,30 @@ class Store:
             }
         }
         atomic_write(self.out / "dataset_info.json", json.dumps(info, ensure_ascii=False, indent=2))
-        return {"exported": len(lines), "skipped": n_skip, "problems": missing}
+        return {"exported": len(lines), "skipped": n_skip, "problems": missing, "no_text": n_no_text}
+
+    def erase_all(self):
+        """done済みアノテーション画像すべてにテキスト消去を実行する。"""
+        self.img_no_text.mkdir(parents=True, exist_ok=True)
+        n_done, n_skip, problems = 0, 0, []
+        for p in sorted(self.ann_dir.glob("*.json")):
+            rec = json.loads(p.read_text(encoding="utf-8"))
+            if rec.get("status") != "done":
+                n_skip += 1
+                continue
+            src = self.image_dir / rec["image"]
+            dst = self.img_no_text / rec["image"]
+            if dst.exists():
+                n_done += 1
+                continue
+            try:
+                print(f"  テキスト消去中: {rec['image']}", flush=True)
+                erase_text(src, dst)
+                n_done += 1
+            except Exception as e:
+                problems.append(f"{rec['image']}: {e}")
+                print(f"  失敗: {rec['image']}: {e}", file=sys.stderr)
+        return {"erased": n_done, "skipped": n_skip, "problems": problems}
 
 
 # ---------------------------------------------------------------- Web
@@ -304,6 +393,15 @@ def create_app(store: Store):
     def export():
         return jsonify(store.export())
 
+    @app.post("/api/erase_text")
+    def erase_text_api():
+        try:
+            r = store.erase_all()
+            exp = store.export()
+            return jsonify({"ok": True, "erase": r, "export": exp})
+        except ImportError as e:
+            return jsonify({"ok": False, "error": str(e)}), 500
+
     return app
 
 
@@ -315,6 +413,8 @@ def main():
     ap.add_argument("--host", default="127.0.0.1", help="待ち受けアドレス（既定: 127.0.0.1）")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--export-only", action="store_true", help="学習データを書き出して終了")
+    ap.add_argument("--erase-text", action="store_true",
+                    help="テキスト消去済み画像を生成して学習データに追加（easyocrが必要）")
     args = ap.parse_args()
 
     image_dir = Path(args.images)
@@ -324,6 +424,20 @@ def main():
     _, dup = store.images()
     if dup:
         print(f"警告: 拡張子だけが異なる同名ファイルは無視します: {', '.join(dup)}", file=sys.stderr)
+
+    if args.erase_text:
+        try:
+            r = store.erase_all()
+            print(f"テキスト消去: {r['erased']} 件（スキップ {r['skipped']} 件）")
+            for prob in r["problems"]:
+                print(f"  失敗: {prob}", file=sys.stderr)
+        except ImportError as e:
+            sys.exit(str(e))
+        exp = store.export()
+        print(f"書き出し: {exp['exported']} 件（うちテキスト消去済み {exp['no_text']} 件） -> {store.out / JSONL_NAME}")
+        for prob in exp["problems"]:
+            print(f"  問題あり: {prob}", file=sys.stderr)
+        return
 
     if args.export_only:
         r = store.export()
